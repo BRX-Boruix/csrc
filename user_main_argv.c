@@ -1,25 +1,23 @@
-/* user_main_argv.c —— 面向"需要 POSIX argv"的程序的入口桥接（3P6-1）。
+/* user_main_argv.c —— 面向"需要 POSIX argv"的程序的入口桥接。
  *
- * ## 与 user_main.c 的区别（关键，两者不能混用）
+ * ## 它现在做什么（2026-12-20 收敛）
  *
- * BORUIX 的入口 ABI（docs/abi/syscall-abi.md §4）里 `argc` 恒为 0 或 1，`argv[0]` 指向
- * **整条命令行字符串**；经 shell 派生时 shell 已剥掉程序名。即"内核不拆词，拆词是用户
- * 程序的职责"。多数 BORUIX 原生 C 程序自己拆词；但**第三方程序**（如 tcc）假定标准 POSIX
- * argv 数组、逐个解析 argv[1..] 的选项——它们在本 ABI 下会"看不到任何参数"
- * （实测：tcc 收到 argc=1 后选项循环一次都不执行，静默退出 0、无输出）。
+ * **只做两件机械事**：注册环境、跑 C++ 静态构造；然后把 POSIX argv 的构造
+ * 交给**唯一实现** `__boruix_posix_argv`（libsys 的 `argv` 模块，C 与 Rust 共用）。
  *
- * 本对象为这类程序把命令行拆成真正的 argv 数组。
+ * ## 为什么把合成逻辑搬走
  *
- * ## 为什么单列一个对象而不改 user_main.c
- *
- * 改 user_main.c 等于**静默改变所有既有 C 程序的 argv 语义**（它们已按"argv[0] 是整条
- * 命令行"写好）。单列对象让两类程序各取所需，链接时**显式选择**。
+ * 此前本文件自己读 AT_EXECFN + 拆词，而 Rust 侧**根本没有**这套语义——同一个程序
+ * 用 C 写得到 `argc=1 + argv[0]=程序名`，用 Rust 写得到 `argc=0`。两套语义对
+ * `std::env::args()` 是致命的（std 移植第一天就踩）。故规则收进 libsys 一处，
+ * 本文件退化成 C ABI 适配器。
  *
  * ## 已知边界（S39）
  *
- * - 只按空白（空格/制表符）拆词，**不处理引号与转义**：BORUIX 的命令行引号语义尚未定义，
- *   等 shell 定了再在此处**单点**跟进（不要在别处再写一套拆词）。
- * - 词数上限 64，超出即停止（不越界、不静默截断成错误内容）。
+ * - 不处理引号与转义：本系统命令行引号语义尚未定义。定义后改的是
+ *   `libsys/src/cmdline.rs` 的 `split_words`（单点），本文件不用动。
+ * - 词数上限由本文件的 av[] 与 line[] 容量决定；装不下时 `__boruix_posix_argv`
+ *   返回 -1，本文件**如实报错退出**，绝不静默截断（S09）。
  */
 
 #include "boruix_crt.h"
@@ -27,83 +25,43 @@
 extern int main(int argc, char **argv);
 extern void __boruix_init_environ(long argc, const char *const *argv);
 
+/* libsys 的单点实现（C ABI）。返回 argv 条数；缓冲不足返回 -1。
+ * 形参类型对照：Rust `isize` -> long，`usize` -> unsigned long（x86_64 LP64）。 */
+extern long __boruix_posix_argv(long argc, const char *const *argv,
+                                 char **out, unsigned long out_cap,
+                                 char *buf, unsigned long buf_cap);
+
+extern long write(int fd, const void *buf, unsigned long n);
+
+/* argv 条数上限（含 argv[0]）。与 libsys ARGV_MAX 同值：那边是唯一的语义上限，
+ * 这边只是**缓冲区容量**。两者不一致时以小的为准（多给的槽位用不上）。 */
 #define BX_MAX_ARGS 64
+/* 命令行字符串区容量：与 libsys MAX_CMDLINE_BYTES 同值（4096）。 */
 #define BX_LINE_MAX 4096
-
-/* 从入口参数块取可执行文件名（auxv 的 AT_EXECFN）。
- *
- * 布局（ABI §4）：[argc] argv[0..argc-1] [NULL] envp... [NULL] (type,val)... [AT_NULL,0]
- *
- * **全程有界扫描**（S02）：布局异常时退回占位名，绝不越界读。
- * 为什么要真名：argv[0] 按 POSIX 应是程序名，第三方程序会用它（打印用法、重定位自身路径）。
- * 拿不到时用 "prog" 兜底，而不是把某个参数冒充成程序名。 */
-static const char *bx_exec_name(const char *const *argv, long argc) {
-    const char *const *p;
-    long guard;
-
-    if (argc < 0 || !argv) {
-        return "prog";
-    }
-    p = argv + argc + 1;              /* 跳过 argc 个 argv 项与其 NULL 终结槽 */
-    for (guard = 0; guard < 4096 && *p; guard++) {
-        p++;                          /* 跳过 envp */
-    }
-    if (guard >= 4096) {
-        return "prog";
-    }
-    p++;                              /* 跳过 envp 的 NULL 终结槽 */
-    for (guard = 0; guard < 256; guard++, p += 2) {
-        if (p[0] == 0) {
-            break;                    /* AT_NULL */
-        }
-        if (p[0] == 31) {             /* AT_EXECFN（与 Linux 同值；单点见 libsys::auxv::AT_EXECFN） */
-            return (const char *)p[1];
-        }
-    }
-    return "prog";
-}
 
 int user_main(long argc, const char *const *argv) {
     static char line[BX_LINE_MAX];
-    static char *av[BX_MAX_ARGS + 2];
-    const char *s;
-    long i = 0;
-    int n = 1;
+    static char *av[BX_MAX_ARGS + 1]; /* +1 = NULL 终结槽 */
+    long n;
 
     /* 环境注册与 user_main.c 同一单点（getenv/environ 才可用）。 */
     __boruix_init_environ(argc, argv);
     /* C++ 静态构造：与 user_main.c **同一单点**（csrc/boruix_crt.h）。 */
     __boruix_run_ctors();
 
-    /* 命令行 = argv[0]（shell 已剥程序名）；无命令行时为空串。 */
-    s = (argc >= 1 && argv && argv[0]) ? argv[0] : "";
-    /* 拷进可写缓冲：下面要就地插入 NUL 作为词分隔。 */
-    for (i = 0; i < (long)sizeof(line) - 1 && s[i]; i++) {
-        line[i] = s[i];
+    n = __boruix_posix_argv(argc, argv, av, (unsigned long)(BX_MAX_ARGS + 1),
+                            line, (unsigned long)sizeof(line));
+    if (n < 0) {
+        /* 如实失败：参数装不下时**不跑** main——跑一个被截断的 argv 会让程序
+         * 以为参数生效了而实际没有（S09：错误优于伪造）。 */
+        static const char msg[] =
+            "user_main: argv too long for entry buffers; refusing to run with truncated argv\n";
+        (void)write(2, msg, sizeof(msg) - 1);
+        return 1;
     }
-    line[i] = 0;
-
-    av[0] = (char *)bx_exec_name(argv, argc);
-    i = 0;
-    while (line[i] && n < BX_MAX_ARGS) {
-        while (line[i] == ' ' || line[i] == '\t') {
-            i++;
-        }
-        if (!line[i]) {
-            break;
-        }
-        av[n++] = &line[i];
-        while (line[i] && line[i] != ' ' && line[i] != '\t') {
-            i++;
-        }
-        if (line[i]) {
-            line[i++] = 0;
-        }
-    }
-    av[n] = 0;
 
     {
-        int rc = main(n, av);
+        int rc = main((int)n, av);
         __boruix_run_dtors();
         return rc;
     }
