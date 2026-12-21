@@ -87,6 +87,15 @@ SECTIONS
         *(.data .data.*)
     }
 
+    /* TLS 输出段：**必须显式安置并页对齐**。
+     *
+     * 不写的后果（实测 2026-12-21）：.tdata/.tbss 成为孤儿段，被 lld 塞在 .data 之后、
+     * 不页对齐，并把后续 LOAD 一起顶歪（实测 LOAD#3 off=0x4f7e0 va=0x44e7e0）。
+     * 内核按页映射，遇到非页对齐的段即拒绝加载，用户侧表现为 shell 返回 126。
+     * C 程序不产生 TLS 所以一直没暴露；std 进了 TLS 后立刻现形。 */
+    . = ALIGN(0x1000);
+    .tdata : { *(.tdata .tdata.*) }
+    .tbss : { *(.tbss .tbss.*) *(.tls_common) }
     . = ALIGN(0x1000);
 
     .bss : {
