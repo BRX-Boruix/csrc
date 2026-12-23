@@ -142,10 +142,20 @@ def build_sysroot_rt(out_dir):
     （实测 duplicate symbol: _start，见 user_main.c 注释）。
     """
     os.makedirs(out_dir, exist_ok=True)
+    # **这两个对象必须编成 PIC**（2026-12-23 实测）：
+    # 它们要进 **PIE** 程序（链接了 .so 的 C 程序一律 PIE），而入口桥会引用链接脚本
+    # 定义的符号（__init_array_start / __ctors_start 等）。非 PIC 时这些引用是
+    # R_X86_64_32 / 32S，lld 直接拒绝：
+    #
+    #   relocation R_X86_64_32 cannot be used against symbol __init_array_start;
+    #   recompile with -fPIC
+    #
+    # 静态链接（ET_EXEC）下 PIC 同样正确，故统一按 PIC 编，不按形态分叉。
+    pic = [f for f in cc_flags() if f != "-fno-pic"] + ["-fPIC"]
     for src, obj in (("user_main.c", "user_main.o"),
                      ("user_main_argv.c", "user_main_argv.o")):
         out = os.path.join(out_dir, obj)
-        run(cc_flags() + ["-c", os.path.join(HERE, src), "-o", out])
+        run(pic + ["-c", os.path.join(HERE, src), "-o", out])
         print(f"[crt] {obj} -> {out}")
     return 0
 
