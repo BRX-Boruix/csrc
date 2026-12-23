@@ -32,6 +32,9 @@ extern long __boruix_posix_argv(long argc, const char *const *argv,
                                  char *buf, unsigned long buf_cap);
 
 extern long write(int fd, const void *buf, unsigned long n);
+/* **main 返回就必须退出**（POSIX 语义）：`_start` 末尾是 `ud2`，若 user_main 只是
+ * `return rc`，控制流回到 _start 就变成非法指令（实测 `sig=4 vector=6`）。 */
+extern void exit(int code);
 
 /* argv 条数上限（含 argv[0]）。与 libsys ARGV_MAX 同值：那边是唯一的语义上限，
  * 这边只是**缓冲区容量**。两者不一致时以小的为准（多给的槽位用不上）。 */
@@ -63,6 +66,8 @@ int user_main(long argc, const char *const *argv) {
     {
         int rc = main((int)n, av);
         __boruix_run_dtors();
-        return rc;
+        // **不返回**：`_start` 末尾是 `ud2`，返回即非法指令。跑完析构就退出。
+        exit(rc);
+        return rc; // 不可达（exit 不返回），保留以满足函数返回类型
     }
 }
