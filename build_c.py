@@ -157,6 +157,13 @@ def build_sysroot_rt(out_dir):
         out = os.path.join(out_dir, obj)
         run(pic + ["-c", os.path.join(HERE, src), "-o", out])
         print(f"[crt] {obj} -> {out}")
+    # **PIE 程序的入口桩**（2026-12-24 补）：链接 `.so` 的 C 程序一律 PIE，而 PIE 用
+    # `crt_start.o`（PIC 版 `_start`）而不是 libc.a 里的强 `_start`。此前这个对象**只有
+    # 手工拷进过 sysroot**，`install` 不产出它 ⇒ 全新装的 sysroot 连 `app.elf` 都链不出来
+    # （实测：`ld.lld: error: cannot open .../lib/crt_start.o`）。
+    out = os.path.join(out_dir, "crt_start.o")
+    run(pic + ["-c", os.path.join(HERE, "crt_start.S"), "-o", out])
+    print(f"[crt] crt_start.o -> {out}")
     return 0
 
 
